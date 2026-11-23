@@ -1,0 +1,43 @@
+// MFRC522 RFID reader - prints card UID to Serial Monitor
+// Library: MFRC522 (install via Library Manager)
+// MFRC522 is 3.3V only - do NOT connect it to 5V.
+//
+// Wiring (MFRC522 -> Uno/Nano):
+//   SDA(SS) -> D10
+//   SCK     -> D13
+//   MOSI    -> D11
+//   MISO    -> D12
+//   RST     -> D9
+//   3.3V    -> 3.3V
+//   GND     -> GND
+// (ESP32: SS=5, SCK=18, MOSI=23, MISO=19, RST=27 - change the pins below)
+
+#include <SPI.h>
+#include <MFRC522.h>
+
+#define SS_PIN  10
+#define RST_PIN 9
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+void setup() {
+  Serial.begin(9600);
+  SPI.begin();
+  rfid.PCD_Init();
+  Serial.println("Tap a card...");
+}
+
+void loop() {
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  Serial.print("UID:");
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    Serial.print(rfid.uid.uidByte[i] < 0x10 ? " 0" : " ");
+    Serial.print(rfid.uid.uidByte[i], HEX);
+  }
+  Serial.println();
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
