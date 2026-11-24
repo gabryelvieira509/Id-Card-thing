@@ -1,43 +1,315 @@
-// MFRC522 RFID reader - prints card UID to Serial Monitor
-// Library: MFRC522 (install via Library Manager)
-// MFRC522 is 3.3V only - do NOT connect it to 5V.
-//
-// Wiring (MFRC522 -> Uno/Nano):
-//   SDA(SS) -> D10
-//   SCK     -> D13
-//   MOSI    -> D11
-//   MISO    -> D12
-//   RST     -> D9
-//   3.3V    -> 3.3V
-//   GND     -> GND
-// (ESP32: SS=5, SCK=18, MOSI=23, MISO=19, RST=27 - change the pins below)
+// ESP32 + OLED 0.96" (SSD1306) - Desk Companion Clock
+// Alterna entre o RELOGIO e o COMPANHEIRO (olhos olhando pros lados, piscando, relaxando)
 
-#include <SPI.h>
-#include <MFRC522.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <time.h>
 
-#define SS_PIN  10
-#define RST_PIN 9
+// ---------- OLED ----------
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
 
-MFRC522 rfid(SS_PIN, RST_PIN);
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-void setup() {
-  Serial.begin(9600);
-  SPI.begin();
-  rfid.PCD_Init();
-  Serial.println("Tap a card...");
+// ---------- WIFI ----------
+const char* ssid = "iPhone";
+const char* password = "Deni-1988";
+
+// ---------- TIME ----------
+const char* ntpServer = "pool.ntp.org";
+const char* timeZone = "EST5EDT,M3.2.0,M11.1.0";
+
+bool timeSynced = false;
+unsigned long lastReconnect = 0;
+unsigned long lastSyncTry = 0;
+
+// ---------- TELAS ----------
+enum View { CLOCK_VIEW, COMPANION_VIEW };
+View view = COMPANION_VIEW;               // comeca com o robozinho ate sincronizar a hora
+unsigned long viewStart = 0;
+unsigned long viewDuration = 3600000UL;   // ajustado quando a hora sincroniza
+
+const unsigned long CLOCK_MS = 10000;     // quanto tempo mostra a hora
+const unsigned long COMPANION_MIN = 10000;  // quanto tempo o robo fica de boa (min)
+const unsigned long COMPANION_MAX = 18000;  // (max)
+
+// ---------- OLHOS ----------
+const int EYE_W = 32;
+const int EYE_H = 36;
+const int EYE_R = 9;
+const int EYE_GAP = 18;
+const int CENTER_X = SCREEN_WIDTH / 2;
+const int CENTER_Y = 32;
+
+enum Mood { NEUTRAL, HAPPY, SLEEPY };
+Mood mood = NEUTRAL;
+
+float curX = 0, curY = 0;
+float tgtX = 0, tgtY = 0;
+bool blinking = false;
+unsigned long blinkStart = 0;
+const unsigned long BLINK_MS = 220;
+unsigned long nextLook = 0, nextBlink = 0, nextMood = 0;
+unsigned long lastFrame = 0;
+
+// ---------- DISPLAY MESSAGE ----------
+void showMessage(String message) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 20);
+  display.println(message);
+  display.display();
 }
 
-void loop() {
-  if (!rfid.PICC_IsNewCardPresent()) return;
-  if (!rfid.PICC_ReadCardSerial()) return;
+// ---------- WIFI CONNECTION ----------
+bool connectWiFi() {
+  showMessage("Connecting WiFi...");
 
-  Serial.print("UID:");
-  for (byte i = 0; i < rfid.uid.size; i++) {
-    Serial.print(rfid.uid.uidByte[i] < 0x10 ? " 0" : " ");
-    Serial.print(rfid.uid.uidByte[i], HEX);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.println("Connecting to WiFi...");
+
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    delay(1000);
+    Serial.print("WiFi Status: ");
+    Serial.println(WiFi.status());
+    attempts++;
   }
-  Serial.println();
 
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi Connected!");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+    showMessage("WiFi Connected!");
+    delay(1000);
+    return true;
+  }
+
+  Serial.println("WiFi Failed!");
+  showMessage("WiFi Failed!");
+  delay(1000);
+  return false;
+}
+
+// ---------- TIME SYNC ----------
+void syncTime() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  showMessage("Syncing time...");
+  configTzTime(timeZone, ntpServer);
+
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 15000)) {
+    Serial.println("Time synchronized!");
+    timeSynced = true;
+    // hora pronta: comeca mostrando o relogio
+    view = CLOCK_VIEW;
+    viewStart = millis();
+    viewDuration = CLOCK_MS;
+  } else {
+    Serial.println("Time sync failed!");
+  }
+}
+
+// ---------- OLHOS ----------
+void drawEye(int cx, int cy, int w, int h) {
+  int x0 = cx - w / 2;
+  int y0 = cy - h / 2;
+  int r = min(EYE_R, h / 2);
+  display.fillRoundRect(x0, y0, w, h, r, SSD1306_WHITE);
+
+  if (mood == HAPPY) {
+    // arco "^ ^"
+    display.fillCircle(cx, cy + h / 2 + 2, w / 2 + 2, SSD1306_BLACK);
+  } else if (mood == SLEEPY) {
+    // palpebra pesada
+    display.fillRect(x0 - 1, y0 - 1, w + 2, h / 2 + 2, SSD1306_BLACK);
+  }
+}
+
+void pickLook() {
+  if (random(0, 10) < 3) { tgtX = 0; tgtY = 0; }
+  else { tgtX = random(-14, 15); tgtY = random(-8, 9); }
+}
+
+void pickMood() {
+  int m = random(0, 10);
+  mood = (m < 6) ? NEUTRAL : (m < 8) ? HAPPY : SLEEPY;
+}
+
+void enterCompanion(unsigned long now) {
+  pickMood();
+  curX = curY = tgtX = tgtY = 0;
+  blinking = false;
+  nextLook = now + 800;
+  nextBlink = now + 1500;
+  nextMood = now + random(4000, 7000);
+}
+
+void drawCompanion(unsigned long now) {
+  // ---- agenda ----
+  if (now >= nextLook) {
+    pickLook();
+    nextLook = now + random(1200, 3500);
+  }
+  if (!blinking && now >= nextBlink) {
+    blinking = true;
+    blinkStart = now;
+    nextBlink = now + random(2500, 6000);
+  }
+  if (now >= nextMood) {
+    pickMood();
+    nextMood = now + random(4000, 8000);
+  }
+
+  // ---- olhar suave ----
+  curX += (tgtX - curX) * 0.25;
+  curY += (tgtY - curY) * 0.25;
+
+  // ---- piscada ----
+  float hScale = 1.0;
+  if (blinking) {
+    float t = (float)(now - blinkStart) / BLINK_MS;
+    if (t >= 1.0) blinking = false;
+    else hScale = 1.0 - 0.9 * sin(PI * t);
+  }
+
+  // ---- abre os olhos ao entrar / fecha ao sair ----
+  unsigned long elapsed = now - viewStart;
+  unsigned long left = (viewDuration > elapsed) ? viewDuration - elapsed : 0;
+  float openAmt = (float)min(min(elapsed, left), 400UL) / 400.0;
+
+  int h = max(4, (int)(EYE_H * hScale * openAmt));
+
+  float gx = (mood == NEUTRAL) ? curX : curX * 0.3;
+  float gy = (mood == NEUTRAL) ? curY : curY * 0.3;
+
+  int leftCx  = CENTER_X - EYE_GAP / 2 - EYE_W / 2 + (int)gx;
+  int rightCx = CENTER_X + EYE_GAP / 2 + EYE_W / 2 + (int)gx;
+  int cy = CENTER_Y + (int)gy;
+
+  display.clearDisplay();
+  drawEye(leftCx, cy, EYE_W, h);
+  drawEye(rightCx, cy, EYE_W, h);
+
+  if (mood == SLEEPY && openAmt > 0.9) {
+    int zy = 6 - (int)((now / 200) % 4);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(112, zy + 4);
+    display.print("z");
+    display.setCursor(120, zy);
+    display.print("Z");
+  }
+
+  display.display();
+}
+
+// ---------- RELOGIO ----------
+void drawClock() {
+  struct tm timeinfo;
+  time_t t = time(nullptr);
+  localtime_r(&t, &timeinfo);
+
+  char timeString[12];
+  char dateString[20];
+  strftime(timeString, sizeof(timeString), "%H:%M:%S", &timeinfo);
+  strftime(dateString, sizeof(dateString), "%m/%d/%Y", &timeinfo);
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // Title
+  display.setTextSize(1);
+  display.setCursor(28, 0);
+  display.println("Gabryel's clock");
+
+  // Time
+  display.setTextSize(2);
+  display.setCursor(16, 20);
+  display.println(timeString);
+
+  // Date
+  display.setTextSize(1);
+  display.setCursor(35, 48);
+  display.println(dateString);
+
+  // WiFi indicator
+  display.setCursor(0, 56);
+  display.print(WiFi.status() == WL_CONNECTED ? "WiFi OK" : "Offline");
+
+  display.display();
+}
+
+// ---------- SETUP ----------
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(21, 22);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED not found!");
+    while (true);
+  }
+
+  randomSeed(esp_random());
+
+  showMessage("Starting ESP32...");
+  delay(1000);
+
+  if (connectWiFi()) {
+    syncTime();
+  }
+
+  if (!timeSynced) {
+    viewStart = millis();
+    enterCompanion(viewStart);
+  } else {
+    // syncTime ja definiu CLOCK_VIEW
+    enterCompanion(millis());
+  }
+}
+
+// ---------- LOOP ----------
+void loop() {
+  unsigned long now = millis();
+
+  // tenta reconectar o WiFi a cada 30s sem travar a animacao
+  if (WiFi.status() != WL_CONNECTED && now - lastReconnect >= 30000) {
+    lastReconnect = now;
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+  }
+
+  // se ainda nao sincronizou a hora, tenta de novo quando tiver WiFi
+  if (!timeSynced && WiFi.status() == WL_CONNECTED && now - lastSyncTry >= 15000) {
+    lastSyncTry = now;
+    syncTime();
+    now = millis();
+  }
+
+  // ~30 FPS
+  if (now - lastFrame < 33) return;
+  lastFrame = now;
+
+  // troca de tela (so alterna se a hora ja foi sincronizada)
+  if (timeSynced && now - viewStart >= viewDuration) {
+    if (view == CLOCK_VIEW) {
+      view = COMPANION_VIEW;
+      viewDuration = random(COMPANION_MIN, COMPANION_MAX);
+      viewStart = now;
+      enterCompanion(now);
+    } else {
+      view = CLOCK_VIEW;
+      viewDuration = CLOCK_MS;
+      viewStart = now;
+    }
+  }
+
+  if (view == CLOCK_VIEW) drawClock();
+  else drawCompanion(now);
 }
